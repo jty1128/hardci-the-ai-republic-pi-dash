@@ -39,13 +39,13 @@ from pi_dash.db.models import (
     GitCodeReviewLink,
     GitIssueSync,
     GithubIssueSync,
-    GithubPullRequestLink,  # noqa: F401 — kept for 356 scrub; webhook now generic-only
+    GithubPullRequestLink,
     GitProviderAccount,
     GitRepository,
     GitRepositoryBinding,
     GithubRepository,
     GithubRepositorySync,
-    GithubWebhookDelivery,  # noqa: F401 — kept for migration/backfill references; webhook now generic-only
+    GithubWebhookDelivery,
     GitWebhookDelivery,
     Integration,
     Label,
@@ -928,12 +928,13 @@ class GithubAppCallbackEndpoint(BaseAPIView):
 
 
 def _refresh_pr_links(payload: dict) -> int:
-    """Refresh the display snapshot of any `GitCodeReviewLink` matching the
-    PR in a `pull_request` webhook. Touches only the link row — never the issue.
+    """Refresh the display snapshot of any attached PR link matching the
+    PR in a `pull_request` webhook. Touches only the link rows — never the issue.
 
-    Sunset 4/6: now updates generic git_code_review_links only (provider='github');
-    legacy github_pull_request_links is no longer written here. See PDASHOSS01-355
-    for the primary PR-link cutover.
+    Updates the generic `GitCodeReviewLink` (provider='github') and, for the
+    legacy PR-link surface that predates the generic cutover, the matching
+    `GithubPullRequestLink` too. Keep the two in sync so either model stays
+    current while detached/legacy links still reference the old table.
 
     Returns the number of links the PR *matched* (0 when no link is attached,
     which the caller maps to a `skipped` delivery). A matched-but-stale delivery
@@ -953,7 +954,29 @@ def _refresh_pr_links(payload: dict) -> int:
     incoming = snapshot.get("pr_updated_at")
 
     matched = 0
-    # Sunset 4/6: legacy github_pull_request_links write removed; generic only.
+    for link in GithubPullRequestLink.objects.filter(
+        repo_owner=owner,
+        repo_name=name,
+        pr_number=number,
+    ):
+        matched += 1
+        if incoming and link.pr_updated_at and incoming < link.pr_updated_at:
+            continue
+        link.title = snapshot.get("title") or ""
+        link.state = snapshot.get("state") or "open"
+        link.merged = bool(snapshot.get("merged"))
+        link.draft = bool(snapshot.get("draft"))
+        link.pr_updated_at = incoming
+        link.save(
+            update_fields=[
+                "title",
+                "state",
+                "merged",
+                "draft",
+                "pr_updated_at",
+                "updated_at",
+            ]
+        )
     for link in GitCodeReviewLink.objects.filter(
         provider="github",
         host_url="https://github.com",
@@ -1032,9 +1055,56 @@ class GithubAppWebhookEndpoint(BaseAPIView):
         installation = payload.get("installation") or {}
         installation_id = installation.get("id")
         action = payload.get("action") or ""
-        # Sunset 4/6: write to generic git_webhook_deliveries (provider='github').
-        # Keep HMAC and response codes identical for GitHub retry behaviour.
-        delivery, created = GitWebhookDelivery.objects.get_or_create(
+        # GitHub reuses the same X-GitHub-Delivery GUID for automatic retries
+        # (on timeout / 5xx) and for a manual "Redeliver". Only fast-return when a
+        # prior attempt reached a terminal-success outcome; a delivery left in
+        # RECEIVED (the request was interrupted mid-processing — e.g. a deploy or
+        # pod restart) or FAILED (an exception was caught below) must be
+        # reprocessed so the snapshot can still converge. Reprocessing is safe:
+        # `_refresh_pr_links` is idempotent and guarded against out-of-order
+        # payloads by the PR's `updated_at`. Without this, a single dropped
+        # `pull_request` (merge) delivery leaves the PR stuck showing "open".
+        terminal_statuses = {
+            GitWebhookDelivery.Status.PROCESSED,
+            GitWebhookDelivery.Status.SKIPPED,
+        }
+        # Idempotency is keyed on the delivery GUID. Legacy
+        # github_webhook_deliveries remain the authority for redeliveries that
+        # predate the generic cutover; the generic row mirrors every write below.
+        legacy_delivery = GithubWebhookDelivery.objects.filter(
+            delivery_id=delivery_uuid
+        ).first()
+        if legacy_delivery is not None:
+            if legacy_delivery.status in terminal_statuses:
+                return Response(
+                    {"status": legacy_delivery.status},
+                    status=status.HTTP_202_ACCEPTED,
+                )
+        else:
+            generic_delivery = GitWebhookDelivery.objects.filter(
+                provider="github",
+                host_url="https://github.com",
+                delivery_id=str(delivery_uuid),
+            ).first()
+            if (
+                generic_delivery is not None
+                and generic_delivery.status in terminal_statuses
+            ):
+                return Response(
+                    {"status": generic_delivery.status},
+                    status=status.HTTP_202_ACCEPTED,
+                )
+        legacy_delivery, _ = GithubWebhookDelivery.objects.get_or_create(
+            delivery_id=delivery_uuid,
+            defaults={
+                "event": event,
+                "action": action,
+                "installation_id": installation_id,
+                "payload": payload,
+                "status": GithubWebhookDelivery.Status.RECEIVED,
+            },
+        )
+        generic_delivery, _ = GitWebhookDelivery.objects.get_or_create(
             provider="github",
             host_url="https://github.com",
             delivery_id=str(delivery_uuid),
@@ -1051,37 +1121,25 @@ class GithubAppWebhookEndpoint(BaseAPIView):
                 ),
             },
         )
-        # GitHub reuses the same X-GitHub-Delivery GUID for automatic retries
-        # (on timeout / 5xx) and for a manual "Redeliver". Only fast-return when a
-        # prior attempt reached a terminal-success outcome; a delivery left in
-        # RECEIVED (the request was interrupted mid-processing — e.g. a deploy or
-        # pod restart) or FAILED (an exception was caught below) must be
-        # reprocessed so the snapshot can still converge. Reprocessing is safe:
-        # `_refresh_pr_links` is idempotent and guarded against out-of-order
-        # payloads by the PR's `updated_at`. Without this, a single dropped
-        # `pull_request` (merge) delivery leaves the PR stuck showing "open".
-        if not created and delivery.status in {
-            GitWebhookDelivery.Status.PROCESSED,
-            GitWebhookDelivery.Status.SKIPPED,
-        }:
-            return Response(
-                {"status": delivery.status}, status=status.HTTP_202_ACCEPTED
-            )
 
         try:
-            delivery.error = ""
+            delivery_status = GitWebhookDelivery.Status.RECEIVED
+            legacy_delivery.error = ""
+            generic_delivery.error = ""
             if event == "ping":
-                delivery.status = GitWebhookDelivery.Status.PROCESSED
+                delivery_status = GitWebhookDelivery.Status.PROCESSED
             elif event == "pull_request":
                 updated = _refresh_pr_links(payload)
-                delivery.status = (
+                delivery_status = (
                     GitWebhookDelivery.Status.PROCESSED
                     if updated
                     else GitWebhookDelivery.Status.SKIPPED
                 )
             elif event in {"installation", "installation_repositories"}:
-                # Sunset 4/6: installation events now target git_provider_accounts.
+                # 4/6 cutover: installation events target git_provider_accounts,
+                # with the legacy github_app_installations row kept in sync.
                 provider_account = None
+                app_installation = None
                 if installation_id:
                     provider_account = GitProviderAccount.objects.filter(
                         provider=GitProviderAccount.Provider.GITHUB,
@@ -1090,182 +1148,284 @@ class GithubAppWebhookEndpoint(BaseAPIView):
                         external_account_id=str(installation_id),
                         deleted_at__isnull=True,
                     ).first()
-                if provider_account is None:
-                    delivery.status = GitWebhookDelivery.Status.SKIPPED
+                    app_installation = GithubAppInstallation.objects.filter(
+                        installation_id=installation_id,
+                        deleted_at__isnull=True,
+                    ).first()
+                if provider_account is None and app_installation is None:
+                    delivery_status = GitWebhookDelivery.Status.SKIPPED
                 else:
                     if event == "installation" and action in {"deleted", "suspend"}:
-                        now = timezone.now()
-                        metadata = {**(provider_account.metadata or {})}
-                        metadata["suspended_at"] = now.isoformat()
-                        provider_account.status = GitProviderAccount.Status.DEGRADED
-                        provider_account.last_check_error = (
-                            "GitHub App installation removed or suspended"
-                        )
-                        provider_account.metadata = metadata
-                        # Note: typed suspended_at column arrives via 356 (0173); until then
-                        # metadata + status is source of truth, matching 0152 backfill.
-                        if hasattr(provider_account, "suspended_at"):
-                            provider_account.suspended_at = now  # type: ignore[attr-defined]
-                            provider_account.save(
+                        if provider_account is not None:
+                            now = timezone.now()
+                            metadata = {**(provider_account.metadata or {})}
+                            metadata["suspended_at"] = now.isoformat()
+                            provider_account.status = GitProviderAccount.Status.DEGRADED
+                            provider_account.last_check_error = (
+                                "GitHub App installation removed or suspended"
+                            )
+                            provider_account.metadata = metadata
+                            # Note: typed suspended_at column arrives via 356 (0173); until then
+                            # metadata + status is source of truth, matching 0152 backfill.
+                            if hasattr(provider_account, "suspended_at"):
+                                provider_account.suspended_at = now  # type: ignore[attr-defined]
+                                provider_account.save(
+                                    update_fields=[
+                                        "status",
+                                        "last_check_error",
+                                        "metadata",
+                                        "suspended_at",
+                                        "updated_at",
+                                    ]
+                                )
+                            else:
+                                provider_account.save(
+                                    update_fields=[
+                                        "status",
+                                        "last_check_error",
+                                        "metadata",
+                                        "updated_at",
+                                    ]
+                                )
+                            # Legacy revoke cache kept for backward-compat token cache.
+                            revoke_installation_cache(int(installation_id))
+                        if app_installation is not None:
+                            now = timezone.now()
+                            app_installation.suspended_at = now
+                            app_installation.last_check_error = (
+                                "GitHub App installation removed or suspended"
+                            )
+                            app_installation.last_checked_at = now
+                            app_installation.save(
                                 update_fields=[
-                                    "status",
-                                    "last_check_error",
-                                    "metadata",
                                     "suspended_at",
-                                    "updated_at",
-                                ]
-                            )
-                        else:
-                            provider_account.save(
-                                update_fields=[
-                                    "status",
                                     "last_check_error",
-                                    "metadata",
+                                    "last_checked_at",
                                     "updated_at",
                                 ]
                             )
-                        # Legacy revoke cache kept for backward-compat token cache.
-                        revoke_installation_cache(int(installation_id))
+                            revoke_installation_cache(int(installation_id))
                     elif event == "installation" and action == "unsuspend":
-                        metadata = {**(provider_account.metadata or {})}
-                        metadata.pop("suspended_at", None)
-                        provider_account.status = GitProviderAccount.Status.CONNECTED
-                        provider_account.last_check_error = ""
-                        provider_account.metadata = metadata
-                        if hasattr(provider_account, "suspended_at"):
-                            provider_account.suspended_at = None  # type: ignore[attr-defined]
-                            provider_account.save(
-                                update_fields=[
-                                    "status",
-                                    "last_check_error",
-                                    "metadata",
-                                    "suspended_at",
-                                    "updated_at",
-                                ]
-                            )
-                        else:
-                            provider_account.save(
-                                update_fields=[
-                                    "status",
-                                    "last_check_error",
-                                    "metadata",
-                                    "updated_at",
-                                ]
-                            )
-                        # Upstream verification for unsuspend: attempt to refresh count like
-                        # _refresh_app_installation, but write only to generic.
-                        try:
-                            from pi_dash.utils.github_client import GithubClient
-
-                            _, _, repo_count = GithubClient.for_installation(
-                                int(installation_id)
-                            ).list_installation_repositories()
+                        if provider_account is not None:
                             metadata = {**(provider_account.metadata or {})}
-                            metadata["repository_count"] = repo_count
-                            now = timezone.now()
-                            provider_account.verified_at = now
-                            provider_account.metadata = metadata
-                            if hasattr(provider_account, "last_checked_at"):
-                                provider_account.last_checked_at = now  # type: ignore[attr-defined]
-                                provider_account.save(
-                                    update_fields=[
-                                        "verified_at",
-                                        "last_checked_at",
-                                        "metadata",
-                                        "last_check_error",
-                                        "updated_at",
-                                    ]
-                                )
-                            else:
-                                provider_account.save(
-                                    update_fields=[
-                                        "verified_at",
-                                        "metadata",
-                                        "last_check_error",
-                                        "updated_at",
-                                    ]
-                                )
-                        except Exception as refresh_exc:
-                            provider_account.last_check_error = str(refresh_exc)[:2000]
-                            if hasattr(provider_account, "last_checked_at"):
-                                provider_account.last_checked_at = timezone.now()  # type: ignore[attr-defined]
-                                provider_account.save(
-                                    update_fields=[
-                                        "last_checked_at",
-                                        "last_check_error",
-                                        "updated_at",
-                                    ]
-                                )
-                            else:
-                                provider_account.save(
-                                    update_fields=["last_check_error", "updated_at"]
-                                )
-                            log_exception(refresh_exc)
-                    elif event == "installation_repositories":
-                        try:
-                            from pi_dash.utils.github_client import GithubClient
-
-                            _, _, repo_count = GithubClient.for_installation(
-                                int(installation_id)
-                            ).list_installation_repositories()
-                            metadata = {**(provider_account.metadata or {})}
-                            metadata["repository_count"] = repo_count
-                            now = timezone.now()
-                            provider_account.verified_at = now
-                            provider_account.metadata = metadata
+                            metadata.pop("suspended_at", None)
+                            provider_account.status = GitProviderAccount.Status.CONNECTED
                             provider_account.last_check_error = ""
-                            if hasattr(provider_account, "last_checked_at"):
-                                provider_account.last_checked_at = now  # type: ignore[attr-defined]
+                            provider_account.metadata = metadata
+                            if hasattr(provider_account, "suspended_at"):
+                                provider_account.suspended_at = None  # type: ignore[attr-defined]
                                 provider_account.save(
                                     update_fields=[
-                                        "verified_at",
-                                        "last_checked_at",
-                                        "metadata",
+                                        "status",
                                         "last_check_error",
+                                        "metadata",
+                                        "suspended_at",
                                         "updated_at",
                                     ]
                                 )
                             else:
                                 provider_account.save(
                                     update_fields=[
-                                        "verified_at",
-                                        "metadata",
+                                        "status",
                                         "last_check_error",
+                                        "metadata",
                                         "updated_at",
                                     ]
                                 )
-                        except Exception as refresh_exc:
-                            provider_account.last_check_error = str(refresh_exc)[:2000]
-                            if hasattr(provider_account, "last_checked_at"):
-                                provider_account.last_checked_at = timezone.now()  # type: ignore[attr-defined]
-                                provider_account.save(
+                            # Upstream verification for unsuspend: attempt to refresh count like
+                            # _refresh_app_installation, but write only to generic.
+                            try:
+                                from pi_dash.utils.github_client import GithubClient
+
+                                _, _, repo_count = GithubClient.for_installation(
+                                    int(installation_id)
+                                ).list_installation_repositories()
+                                metadata = {**(provider_account.metadata or {})}
+                                metadata["repository_count"] = repo_count
+                                now = timezone.now()
+                                provider_account.verified_at = now
+                                provider_account.metadata = metadata
+                                if hasattr(provider_account, "last_checked_at"):
+                                    provider_account.last_checked_at = now  # type: ignore[attr-defined]
+                                    provider_account.save(
+                                        update_fields=[
+                                            "verified_at",
+                                            "last_checked_at",
+                                            "metadata",
+                                            "last_check_error",
+                                            "updated_at",
+                                        ]
+                                    )
+                                else:
+                                    provider_account.save(
+                                        update_fields=[
+                                            "verified_at",
+                                            "metadata",
+                                            "last_check_error",
+                                            "updated_at",
+                                        ]
+                                    )
+                            except Exception as refresh_exc:
+                                provider_account.last_check_error = str(refresh_exc)[:2000]
+                                if hasattr(provider_account, "last_checked_at"):
+                                    provider_account.last_checked_at = timezone.now()  # type: ignore[attr-defined]
+                                    provider_account.save(
+                                        update_fields=[
+                                            "last_checked_at",
+                                            "last_check_error",
+                                            "updated_at",
+                                        ]
+                                    )
+                                else:
+                                    provider_account.save(
+                                        update_fields=["last_check_error", "updated_at"]
+                                    )
+                                log_exception(refresh_exc)
+                        if app_installation is not None:
+                            app_installation.suspended_at = None
+                            app_installation.last_check_error = ""
+                            try:
+                                from pi_dash.utils.github_client import GithubClient
+
+                                _, _, repo_count = GithubClient.for_installation(
+                                    int(installation_id)
+                                ).list_installation_repositories()
+                                now = timezone.now()
+                                app_installation.repository_count = repo_count
+                                app_installation.verified_at = now
+                                app_installation.last_checked_at = now
+                                app_installation.save(
                                     update_fields=[
+                                        "suspended_at",
+                                        "last_check_error",
+                                        "repository_count",
+                                        "verified_at",
+                                        "last_checked_at",
+                                        "updated_at",
+                                    ]
+                                )
+                            except Exception as refresh_exc:
+                                app_installation.last_check_error = str(refresh_exc)[:2000]
+                                app_installation.last_checked_at = timezone.now()
+                                app_installation.save(
+                                    update_fields=[
+                                        "last_check_error",
+                                        "last_checked_at",
+                                        "updated_at",
+                                    ]
+                                )
+                                log_exception(refresh_exc)
+                    elif event == "installation_repositories":
+                        if provider_account is not None:
+                            try:
+                                from pi_dash.utils.github_client import GithubClient
+
+                                _, _, repo_count = GithubClient.for_installation(
+                                    int(installation_id)
+                                ).list_installation_repositories()
+                                metadata = {**(provider_account.metadata or {})}
+                                metadata["repository_count"] = repo_count
+                                now = timezone.now()
+                                provider_account.verified_at = now
+                                provider_account.metadata = metadata
+                                provider_account.last_check_error = ""
+                                if hasattr(provider_account, "last_checked_at"):
+                                    provider_account.last_checked_at = now  # type: ignore[attr-defined]
+                                    provider_account.save(
+                                        update_fields=[
+                                            "verified_at",
+                                            "last_checked_at",
+                                            "metadata",
+                                            "last_check_error",
+                                            "updated_at",
+                                        ]
+                                    )
+                                else:
+                                    provider_account.save(
+                                        update_fields=[
+                                            "verified_at",
+                                            "metadata",
+                                            "last_check_error",
+                                            "updated_at",
+                                        ]
+                                    )
+                            except Exception as refresh_exc:
+                                provider_account.last_check_error = str(refresh_exc)[:2000]
+                                if hasattr(provider_account, "last_checked_at"):
+                                    provider_account.last_checked_at = timezone.now()  # type: ignore[attr-defined]
+                                    provider_account.save(
+                                        update_fields=[
+                                            "last_checked_at",
+                                            "last_check_error",
+                                            "updated_at",
+                                        ]
+                                    )
+                                else:
+                                    provider_account.save(
+                                        update_fields=["last_check_error", "updated_at"]
+                                    )
+                                log_exception(refresh_exc)
+                        if app_installation is not None:
+                            try:
+                                from pi_dash.utils.github_client import GithubClient
+
+                                _, _, repo_count = GithubClient.for_installation(
+                                    int(installation_id)
+                                ).list_installation_repositories()
+                                now = timezone.now()
+                                app_installation.repository_count = repo_count
+                                app_installation.verified_at = now
+                                app_installation.last_checked_at = now
+                                app_installation.last_check_error = ""
+                                app_installation.save(
+                                    update_fields=[
+                                        "repository_count",
+                                        "verified_at",
                                         "last_checked_at",
                                         "last_check_error",
                                         "updated_at",
                                     ]
                                 )
-                            else:
-                                provider_account.save(
-                                    update_fields=["last_check_error", "updated_at"]
+                            except Exception as refresh_exc:
+                                app_installation.last_check_error = str(refresh_exc)[:2000]
+                                app_installation.last_checked_at = timezone.now()
+                                app_installation.save(
+                                    update_fields=[
+                                        "last_check_error",
+                                        "last_checked_at",
+                                        "updated_at",
+                                    ]
                                 )
-                            log_exception(refresh_exc)
-                    delivery.status = GitWebhookDelivery.Status.PROCESSED
+                                log_exception(refresh_exc)
+                    delivery_status = GitWebhookDelivery.Status.PROCESSED
             else:
-                delivery.status = GitWebhookDelivery.Status.SKIPPED
-            delivery.processed_at = timezone.now()
-            delivery.save(
+                delivery_status = GitWebhookDelivery.Status.SKIPPED
+            legacy_delivery.status = delivery_status
+            generic_delivery.status = delivery_status
+            legacy_delivery.processed_at = timezone.now()
+            generic_delivery.processed_at = timezone.now()
+            legacy_delivery.save(
+                update_fields=["status", "error", "processed_at", "updated_at"]
+            )
+            generic_delivery.save(
                 update_fields=["status", "error", "processed_at", "updated_at"]
             )
         except Exception as e:
             log_exception(e)
-            delivery.status = GitWebhookDelivery.Status.FAILED
-            delivery.error = str(e)[:2000]
-            delivery.processed_at = timezone.now()
-            delivery.save(
+            delivery_status = GitWebhookDelivery.Status.FAILED
+            legacy_delivery.status = delivery_status
+            legacy_delivery.error = str(e)[:2000]
+            generic_delivery.status = delivery_status
+            generic_delivery.error = str(e)[:2000]
+            legacy_delivery.processed_at = timezone.now()
+            generic_delivery.processed_at = timezone.now()
+            legacy_delivery.save(
                 update_fields=["status", "error", "processed_at", "updated_at"]
             )
-        return Response({"status": delivery.status}, status=status.HTTP_202_ACCEPTED)
+            generic_delivery.save(
+                update_fields=["status", "error", "processed_at", "updated_at"]
+            )
+        return Response({"status": delivery_status}, status=status.HTTP_202_ACCEPTED)
 
 
 # --------------------------------------------------------------------- project
