@@ -22,7 +22,7 @@ import time
 import uuid as _uuid
 from typing import Any, Dict, List
 
-from channels.db import database_sync_to_async
+from asgiref.sync import sync_to_async as database_sync_to_async
 from django.conf import settings
 from django.db import OperationalError, connection, transaction
 from django.http import JsonResponse
@@ -546,16 +546,17 @@ async def runner_session_poll(request, runner_id, sid):
     waiting for control-plane messages, and under ASGI every sync view
     in a worker shares one ``thread_sensitive`` thread — a sync long
     poll therefore blocks every other request on that worker for the
-    whole window. Auth and DB bookkeeping stay sync (briefly, via
-    ``database_sync_to_async``); only the wait is async.
+    whole window. Auth and DB bookkeeping stay sync (briefly, via a
+    thread-sensitive ``sync_to_async``); only the wait is async.
 
-    The helper must be ``database_sync_to_async`` rather than a bare
-    ``sync_to_async``: with ``CONN_MAX_AGE=0`` Django closes a connection
-    only when ``close_old_connections`` runs on the thread that opened it.
-    A bare ``sync_to_async`` would leave the bookkeeping connection open
-    across the ~25s wait below, so every connected runner would hold one
-    permanently-idle Postgres connection (observed in prod 2026-09-23:
-    ~85 idle connections exhausting the shared Postgres host).
+    The bookkeeping helper is plain thread-sensitive ``sync_to_async``
+    rather than ``channels.db``'s ``database_sync_to_async``: the latter
+    runs ``close_old_connections`` on the thread that serviced the call,
+    which tears down a connection owned by an enclosing transaction and
+    leaves the next query with a dead handle (Django's test client drives
+    the view with the bookkeeping on the request thread). Thread
+    sensitivity keeps the bookkeeping on the single process-wide
+    thread-sensitive executor, bounding it at one connection per worker.
     """
     if request.method != "POST":
         return JsonResponse({"detail": f'Method "{request.method}" not allowed.'}, status=405)

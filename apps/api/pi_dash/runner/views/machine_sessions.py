@@ -29,7 +29,7 @@ import time
 import uuid as _uuid
 from typing import Any, Dict, List
 
-from channels.db import database_sync_to_async
+from asgiref.sync import sync_to_async as database_sync_to_async
 from django.conf import settings
 from django.db import transaction
 from django.http import JsonResponse
@@ -279,12 +279,17 @@ async def machine_session_poll(request, dev_machine_id, sid):
     ``LONG_POLL_INTERVAL_SECS`` waiting for control messages, and under
     ASGI a sync long poll would block every other request sharing the
     worker's ``thread_sensitive`` thread. Auth + DB bookkeeping stay
-    sync (briefly, via ``database_sync_to_async``); only the wait is async.
+    sync (briefly, via a thread-sensitive ``sync_to_async``); only the
+    wait is async.
 
-    ``database_sync_to_async``, not a bare ``sync_to_async``: see the
-    matching note on ``runner_session_poll``. A bare one would hold the
-    bookkeeping connection open across the wait below, so every connected
-    dev machine would pin a permanently-idle Postgres connection.
+    The bookkeeping helper is plain thread-sensitive ``sync_to_async``
+    rather than ``channels.db``'s ``database_sync_to_async``: the latter
+    runs ``close_old_connections`` on the thread that serviced the call,
+    which tears down a connection owned by an enclosing transaction and
+    leaves the next query with a dead handle (Django's test client drives
+    the view with the bookkeeping on the request thread). Thread
+    sensitivity keeps the bookkeeping on the single process-wide
+    thread-sensitive executor, bounding it at one connection per worker.
     """
     if request.method != "POST":
         return JsonResponse(
