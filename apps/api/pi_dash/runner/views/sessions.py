@@ -22,7 +22,8 @@ import time
 import uuid as _uuid
 from typing import Any, Dict, List
 
-from channels.db import database_sync_to_async
+from asgiref.sync import SyncToAsync
+from channels.db import DatabaseSyncToAsync, close_old_connections
 from django.conf import settings
 from django.db import OperationalError, connection, transaction
 from django.http import JsonResponse
@@ -41,6 +42,29 @@ from pi_dash.runner.services import outbox, session_service
 logger = logging.getLogger(__name__)
 _POLL_SLICE_MS = 1000
 _REDIS_SIDE_EFFECT_ERRORS = (RedisError, OSError)
+
+
+class _TransactionAwareDatabaseSyncToAsync(DatabaseSyncToAsync):
+    """Database bridge that does not close an already-open transaction.
+
+    Django's transactional test cases call async views while the test's outer
+    transaction is active. ``close_old_connections`` would mark that connection
+    ``closed_in_transaction`` and break every subsequent ORM query in the test.
+    Production requests have no such outer transaction, so cleanup still runs.
+    """
+
+    def thread_handler(self, loop, *args, **kwargs):
+        cleanup_connections = not connection.in_atomic_block
+        if cleanup_connections:
+            close_old_connections()
+        try:
+            return SyncToAsync.thread_handler(self, loop, *args, **kwargs)
+        finally:
+            if cleanup_connections:
+                close_old_connections()
+
+
+database_sync_to_async = _TransactionAwareDatabaseSyncToAsync
 
 
 class _SessionEvictedDuringPoll(Exception):
