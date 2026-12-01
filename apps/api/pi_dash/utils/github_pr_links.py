@@ -73,7 +73,7 @@ def _matching_code_review_link(owner: str, name: str, number: int) -> GitCodeRev
     )
 
 
-def _ensure_code_review_link(link: GithubPullRequestLink) -> None:
+def ensure_code_review_link(link: GithubPullRequestLink) -> None:
     existing = _matching_code_review_link(link.repo_owner, link.repo_name, link.pr_number)
     state = "merged" if link.merged else ("closed" if link.state == GithubPullRequestLink.State.CLOSED else "open")
     fields = {
@@ -142,7 +142,7 @@ def attach_pull_request(*, project_id, issue_id, workspace_slug: str, raw_url: s
     if existing is not None:
         if str(existing.issue_id) != str(issue_id):
             raise PullRequestAlreadyLinked(existing.issue_id)
-        _ensure_code_review_link(existing)
+        ensure_code_review_link(existing)
         return existing, False
 
     existing_review = _matching_code_review_link(owner, name, number)
@@ -160,7 +160,7 @@ def attach_pull_request(*, project_id, issue_id, workspace_slug: str, raw_url: s
             url=f"https://github.com/{owner}/{name}/pull/{number}",
             **snapshot,
         )
-        _ensure_code_review_link(link)
+        ensure_code_review_link(link)
         return link, True
     except IntegrityError:
         # A concurrent attach won the partial-unique race; resolve to the row
@@ -170,5 +170,5 @@ def attach_pull_request(*, project_id, issue_id, workspace_slug: str, raw_url: s
             raise
         if str(existing.issue_id) != str(issue_id):
             raise PullRequestAlreadyLinked(existing.issue_id)
-        _ensure_code_review_link(existing)
+        ensure_code_review_link(existing)
         return existing, False

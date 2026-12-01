@@ -39,13 +39,13 @@ from pi_dash.db.models import (
     GitCodeReviewLink,
     GitIssueSync,
     GithubIssueSync,
-    GithubPullRequestLink,  # noqa: F401 — kept for 356 scrub; webhook now generic-only
+    GithubPullRequestLink,
     GitProviderAccount,
     GitRepository,
     GitRepositoryBinding,
     GithubRepository,
     GithubRepositorySync,
-    GithubWebhookDelivery,  # noqa: F401 — kept for migration/backfill references; webhook now generic-only
+    GithubWebhookDelivery,
     GitWebhookDelivery,
     Integration,
     Label,
@@ -56,6 +56,7 @@ from pi_dash.db.models import (
 )
 from pi_dash.license.utils.encryption import decrypt_data, encrypt_data
 from pi_dash.utils.exception_logger import log_exception
+from pi_dash.utils.github_pr_links import ensure_code_review_link
 from pi_dash.utils.github_app_auth import (
     GithubAppAuthError,
     GithubAppConfigError,
@@ -952,27 +953,58 @@ def _refresh_pr_links(payload: dict) -> int:
     snapshot = pr_snapshot_from_payload(pull_request)
     incoming = snapshot.get("pr_updated_at")
 
-    matched = 0
-    # Sunset 4/6: legacy github_pull_request_links write removed; generic only.
-    for link in GitCodeReviewLink.objects.filter(
+    matched_issues = set()
+    for link in GithubPullRequestLink.objects.filter(
+        repo_owner=owner,
+        repo_name=name,
+        pr_number=number,
+    ):
+        matched_issues.add(link.issue_id)
+        if incoming and link.pr_updated_at and incoming < link.pr_updated_at:
+            continue
+        link.title = snapshot.get("title") or ""
+        link.state = snapshot.get("state") or GithubPullRequestLink.State.OPEN
+        link.merged = bool(snapshot.get("merged"))
+        link.draft = bool(snapshot.get("draft"))
+        link.pr_updated_at = incoming
+        link.save(
+            update_fields=[
+                "title",
+                "state",
+                "merged",
+                "draft",
+                "pr_updated_at",
+                "updated_at",
+            ]
+        )
+        ensure_code_review_link(link)
+
+    for review_link in GitCodeReviewLink.objects.filter(
         provider="github",
         host_url="https://github.com",
         namespace=owner,
         repo_name=name,
         external_iid=str(number),
     ):
-        matched += 1
-        if incoming and link.remote_updated_at and incoming < link.remote_updated_at:
+        matched_issues.add(review_link.issue_id)
+        if (
+            incoming
+            and review_link.remote_updated_at
+            and incoming < review_link.remote_updated_at
+        ):
             continue
-        link.title = snapshot.get("title") or ""
-        link.state = (
+        review_link.title = snapshot.get("title") or ""
+        review_link.state = (
             "merged" if snapshot.get("merged") else snapshot.get("state") or "open"
         )
-        link.merged = bool(snapshot.get("merged"))
-        link.draft = bool(snapshot.get("draft"))
-        link.remote_updated_at = incoming
-        link.metadata = {**(link.metadata or {}), "remote": pull_request}
-        link.save(
+        review_link.merged = bool(snapshot.get("merged"))
+        review_link.draft = bool(snapshot.get("draft"))
+        review_link.remote_updated_at = incoming
+        review_link.metadata = {
+            **(review_link.metadata or {}),
+            "remote": pull_request,
+        }
+        review_link.save(
             update_fields=[
                 "title",
                 "state",
@@ -983,7 +1015,7 @@ def _refresh_pr_links(payload: dict) -> int:
                 "updated_at",
             ]
         )
-    return matched
+    return len(matched_issues)
 
 
 class GithubAppWebhookEndpoint(BaseAPIView):
@@ -1032,7 +1064,16 @@ class GithubAppWebhookEndpoint(BaseAPIView):
         installation = payload.get("installation") or {}
         installation_id = installation.get("id")
         action = payload.get("action") or ""
-        # Sunset 4/6: write to generic git_webhook_deliveries (provider='github').
+        legacy_delivery, legacy_created = GithubWebhookDelivery.objects.get_or_create(
+            delivery_id=str(delivery_uuid),
+            defaults={
+                "event": event,
+                "action": action,
+                "installation_id": installation_id,
+                "payload": payload,
+                "status": GithubWebhookDelivery.Status.RECEIVED,
+            },
+        )
         # Keep HMAC and response codes identical for GitHub retry behaviour.
         delivery, created = GitWebhookDelivery.objects.get_or_create(
             provider="github",
@@ -1051,6 +1092,50 @@ class GithubAppWebhookEndpoint(BaseAPIView):
                 ),
             },
         )
+        if legacy_created and not created:
+            legacy_delivery.event = delivery.event
+            legacy_delivery.action = delivery.action
+            legacy_delivery.installation_id = installation_id
+            legacy_delivery.payload = delivery.payload
+            legacy_delivery.status = delivery.status
+            legacy_delivery.processed_at = delivery.processed_at
+            legacy_delivery.error = delivery.error
+            legacy_delivery.save(
+                update_fields=[
+                    "event",
+                    "action",
+                    "installation_id",
+                    "payload",
+                    "status",
+                    "processed_at",
+                    "error",
+                    "updated_at",
+                ]
+            )
+        elif created and not legacy_created:
+            delivery.event = legacy_delivery.event
+            delivery.action = legacy_delivery.action
+            delivery.payload = legacy_delivery.payload
+            delivery.status = legacy_delivery.status
+            delivery.processed_at = legacy_delivery.processed_at
+            delivery.error = legacy_delivery.error
+            if installation_id is not None:
+                delivery.metadata = {
+                    **(delivery.metadata or {}),
+                    "legacy_installation_id": installation_id,
+                }
+            delivery.save(
+                update_fields=[
+                    "event",
+                    "action",
+                    "payload",
+                    "status",
+                    "processed_at",
+                    "error",
+                    "metadata",
+                    "updated_at",
+                ]
+            )
         # GitHub reuses the same X-GitHub-Delivery GUID for automatic retries
         # (on timeout / 5xx) and for a manual "Redeliver". Only fast-return when a
         # prior attempt reached a terminal-success outcome; a delivery left in
@@ -1060,16 +1145,36 @@ class GithubAppWebhookEndpoint(BaseAPIView):
         # `_refresh_pr_links` is idempotent and guarded against out-of-order
         # payloads by the PR's `updated_at`. Without this, a single dropped
         # `pull_request` (merge) delivery leaves the PR stuck showing "open".
-        if not created and delivery.status in {
+        terminal_status = None
+        if delivery.status in {
             GitWebhookDelivery.Status.PROCESSED,
             GitWebhookDelivery.Status.SKIPPED,
         }:
+            terminal_status = delivery.status
+        elif legacy_delivery.status in {
+            GithubWebhookDelivery.Status.PROCESSED,
+            GithubWebhookDelivery.Status.SKIPPED,
+        }:
+            terminal_status = legacy_delivery.status
+        if terminal_status is not None:
+            delivery.status = terminal_status
+            delivery.error = ""
+            legacy_delivery.status = terminal_status
+            legacy_delivery.error = ""
+            delivery.save(update_fields=["status", "error", "updated_at"])
+            legacy_delivery.save(update_fields=["status", "error", "updated_at"])
             return Response(
                 {"status": delivery.status}, status=status.HTTP_202_ACCEPTED
             )
 
         try:
             delivery.error = ""
+            legacy_delivery.error = ""
+            legacy_delivery.event = event
+            legacy_delivery.action = action
+            legacy_delivery.payload = payload
+            if installation_id is not None:
+                legacy_delivery.installation_id = installation_id
             if event == "ping":
                 delivery.status = GitWebhookDelivery.Status.PROCESSED
             elif event == "pull_request":
@@ -1082,6 +1187,7 @@ class GithubAppWebhookEndpoint(BaseAPIView):
             elif event in {"installation", "installation_repositories"}:
                 # Sunset 4/6: installation events now target git_provider_accounts.
                 provider_account = None
+                app_installation = None
                 if installation_id:
                     provider_account = GitProviderAccount.objects.filter(
                         provider=GitProviderAccount.Provider.GITHUB,
@@ -1090,7 +1196,31 @@ class GithubAppWebhookEndpoint(BaseAPIView):
                         external_account_id=str(installation_id),
                         deleted_at__isnull=True,
                     ).first()
-                if provider_account is None:
+                    app_installation = GithubAppInstallation.objects.select_related(
+                        "workspace_integration__workspace"
+                    ).filter(installation_id=installation_id).first()
+                if app_installation is not None:
+                    if event == "installation" and action in {"deleted", "suspend"}:
+                        now = timezone.now()
+                        app_installation.suspended_at = now
+                        app_installation.last_check_error = (
+                            "GitHub App installation removed or suspended"
+                        )
+                        app_installation.save(
+                            update_fields=["suspended_at", "last_check_error", "updated_at"]
+                        )
+                        revoke_installation_cache(int(installation_id))
+                    else:
+                        if event == "installation" and action == "unsuspend":
+                            app_installation.suspended_at = None
+                            app_installation.last_check_error = ""
+                        _refresh_app_installation(
+                            app_installation,
+                            extra_update_fields=["suspended_at", "last_check_error"],
+                        )
+                    _upsert_git_account_for_app(app_installation)
+                    delivery.status = GitWebhookDelivery.Status.PROCESSED
+                elif provider_account is None:
                     delivery.status = GitWebhookDelivery.Status.SKIPPED
                 else:
                     if event == "installation" and action in {"deleted", "suspend"}:
@@ -1253,16 +1383,36 @@ class GithubAppWebhookEndpoint(BaseAPIView):
                     delivery.status = GitWebhookDelivery.Status.PROCESSED
             else:
                 delivery.status = GitWebhookDelivery.Status.SKIPPED
+            legacy_delivery.status = delivery.status
             delivery.processed_at = timezone.now()
+            legacy_delivery.processed_at = delivery.processed_at
             delivery.save(
                 update_fields=["status", "error", "processed_at", "updated_at"]
+            )
+            legacy_delivery.save(
+                update_fields=[
+                    "event",
+                    "action",
+                    "installation_id",
+                    "payload",
+                    "status",
+                    "error",
+                    "processed_at",
+                    "updated_at",
+                ]
             )
         except Exception as e:
             log_exception(e)
             delivery.status = GitWebhookDelivery.Status.FAILED
             delivery.error = str(e)[:2000]
             delivery.processed_at = timezone.now()
+            legacy_delivery.status = delivery.status
+            legacy_delivery.error = delivery.error
+            legacy_delivery.processed_at = delivery.processed_at
             delivery.save(
+                update_fields=["status", "error", "processed_at", "updated_at"]
+            )
+            legacy_delivery.save(
                 update_fields=["status", "error", "processed_at", "updated_at"]
             )
         return Response({"status": delivery.status}, status=status.HTTP_202_ACCEPTED)
